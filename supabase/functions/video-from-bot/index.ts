@@ -16,7 +16,11 @@ import { normalizeTargetPlatform, platformLabel } from "../_shared/youtube-trend
 import {
   buildCausalReviewPrompt,
   buildFastReviewPrompt,
+  buildRenderReviewPrompt,
   CAUSAL_REVIEW_SCHEMA,
+  composeReviewText,
+  gateRenderReview,
+  RENDER_REVIEW_SCHEMA,
   executeCausalEnrichment,
   FAST_REVIEW_SCHEMA,
   hasCausalPattern,
@@ -157,6 +161,51 @@ async function разобрать(
   return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}");
 }
 
+/**
+ * Второй разбор: готовый ролик против полного промта (07.12.2026). Нужен
+ * отдельно от быстрого: идея находится только ПОСЛЕ быстрого разбора — по
+ * зверю в кадре, а без подписи Gemini раньше вообще не видел задумку.
+ */
+async function разобратьПротивПромта(
+  admin: SupabaseClient,
+  bytes: Uint8Array,
+  productionPrompt: string | null,
+  задумка: string,
+  targetPlatform: string,
+): Promise<Record<string, unknown>> {
+  const { token, project } = await googleToken(admin);
+  const url = `https://${REGION}-aiplatform.googleapis.com/v1/projects/${project}` +
+    `/locations/${REGION}/publishers/google/models/${MODEL}:generateContent`;
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      contents: [{
+        role: "user",
+        parts: [
+          { inlineData: { mimeType: "video/mp4", data: toBase64(bytes) } },
+          {
+            text: buildRenderReviewPrompt({
+              targetPlatformLabel: platformLabel(targetPlatform),
+              productionPrompt,
+              ideaContext: задумка,
+            }),
+          },
+        ],
+      }],
+      generationConfig: {
+        temperature: 0.3,
+        responseMimeType: "application/json",
+        responseSchema: RENDER_REVIEW_SCHEMA,
+      },
+    }),
+    signal: AbortSignal.timeout(70_000),
+  });
+  const data = await res.json();
+  if (!res.ok) throw new Error(JSON.stringify(data).slice(0, 200));
+  return JSON.parse(data.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}");
+}
+
 /** Проверяет только causal pattern; полный owner-review повторно не делает. */
 async function проверитьCausalPattern(
   admin: SupabaseClient,
@@ -280,13 +329,17 @@ Deno.serve(async (req) => {
     const videoUrl = admin.storage.from("post-photos").getPublicUrl(key).data.publicUrl;
 
     let разбор: FastReview;
+    let быстрыйУпал = false;
     const fastReviewStartedAt = performance.now();
     try {
       разбор = await разобрать(admin, bytes, задумка, targetPlatform);
     } catch (e) {
+      // 07.12.2026: раньше здесь стояло ok: true — сбой выдавал себя за
+      // «годен». Теперь честно: не проверено, без строки «Смысл».
+      быстрыйУпал = true;
       разбор = {
         review: `Разобрать ролик не вышло: ${e instanceof Error ? e.message : String(e)}`,
-        ok: true, speech: "", tag: "", hooks: [],
+        ok: false, speech: "", tag: "", hooks: [],
       };
     }
     const fastReviewMs = elapsedMs(fastReviewStartedAt);
@@ -351,6 +404,26 @@ Deno.serve(async (req) => {
       }
     }
 
+    // Второй разбор — против полного промта, когда идея известна (07.12.2026).
+    // Без идеи сравнивать не с чем: проверяем досмотр по одной картинке.
+    // Сбой — NOT_VERIFIED, ролик НЕ считается годным.
+    let renderReview: Record<string, unknown> | null = null;
+    if (!быстрыйУпал) {
+      try {
+        renderReview = gateRenderReview(await разобратьПротивПромта(
+          admin, bytes, typeof idea?.prompt === "string" ? idea.prompt : null, задумка, targetPlatform,
+        ));
+        renderReview.compared_with_prompt = typeof idea?.prompt === "string" && idea.prompt.length > 0;
+      } catch (e) {
+        renderReview = {
+          render_verdict: "NOT_VERIFIED",
+          error: (e instanceof Error ? e.message : String(e)).slice(0, 200),
+        };
+      }
+      разбор.review = composeReviewText(разбор.review, renderReview);
+      разбор.ok = renderReview.render_verdict === "APPROVE" && /Смысл:\s*прош[её]л/i.test(разбор.review);
+    }
+
     // Каждый присланный файл — своя карточка. Схлопывание «одна идея — одна
     // карточка» (02.09) отменено 07.09: бот вешает на файл без подписи
     // активную идею, и пять разных роликов 06.09 (волк, две обезьяны, два
@@ -371,6 +444,7 @@ Deno.serve(async (req) => {
         raw_video_url: videoUrl,
         status: "new",
         review: разбор.review,
+        render_review: renderReview ?? { render_verdict: "NOT_VERIFIED", error: "быстрый разбор не завершился" },
         tag: разбор.tag?.slice(0, 40) || null,
         hook_options: (разбор.hooks ?? []).slice(0, 5).map((h) => h.slice(0, 60)),
         caption_options: [],
@@ -393,7 +467,13 @@ Deno.serve(async (req) => {
     // Разбор отдельным сообщением: формат проверяем по данным Telegram
     // Реплику выносим отдельной строкой: по ней сразу видно, проглотил ли
     // герой окончание — из-за этого переделывали скорпиона четыре раза.
-    let текст = `<b>Разбор ролика</b>\n\n${разбор.review}`;
+    let текст = быстрыйУпал || renderReview?.render_verdict === "NOT_VERIFIED"
+      ? `<b>Ролик сохранён, но автоматическая проверка не завершилась.</b>\n\n${разбор.review}`
+      : `<b>Разбор ролика</b>\n\n${разбор.review}`;
+    if (renderReview?.render_verdict === "REVISE" && renderReview.revision_instruction) {
+      текст += `\n\n<b>Что переделать:</b> ${String(renderReview.revision_instruction)
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")}`;
+    }
     if (разбор.speech) текст += `\n\n<b>Слышно так:</b> «${разбор.speech}»`;
     if (video.width && video.height && video.width > video.height) {
       текст += `\n\n⚠️ Кадр горизонтальный. В приложении Gemini формат <b>9:16</b> — ` +

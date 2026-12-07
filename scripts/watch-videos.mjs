@@ -34,6 +34,7 @@ import { spawn } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { причинаОстановкиClaude } from './lib/claude-availability.mjs';
 import { parseMeaningReview, assessVideoMeasurement } from './lib/video-meaning.mjs';
+import { parseGenerationSidecar, sidecarPathForVideo } from './lib/video-generation.mjs';
 
 const VIDEO_EXT = new Set(['.mp4', '.mov', '.webm', '.m4v']);
 // Темп опроса — главный расход трафика всего проекта. При 5 с и девяти
@@ -60,6 +61,10 @@ const POSTPROD_DIR = join(
 const stableSizes = new Map();
 
 const root = new URL('..', import.meta.url);
+// Временная ручная пауза только для Claude-бригады. Приём роликов, публикации
+// и остальные обязанности приёмника продолжают работать. Удаление флажка
+// возвращает прежнее поведение без изменения кода или планировщика.
+const паузаClaude = fileURLToPath(new URL('CLAUDE_PAUSED', root));
 const env = {};
 for (const line of readFileSync(new URL('.env', root), 'utf8').split(/\r?\n/)) {
   const m = line.match(/^([A-Z_]+)=(.*)$/);
@@ -178,6 +183,14 @@ async function вВертикаль(input) {
 async function метаданные(videoPath) {
   const stem = basename(videoPath, extname(videoPath));
 
+  // Claude Code generator writes an exact sidecar, so two simultaneous jobs
+  // never have to be matched by filename or recency.
+  const generationSidecarPath = sidecarPathForVideo(videoPath);
+  if (existsSync(generationSidecarPath)) {
+    const meta = parseGenerationSidecar(readFileSync(generationSidecarPath, 'utf8'));
+    return { ...meta, generationSidecarPath };
+  }
+
   let taskPath = join(promptDir, `${stem}.txt`);
   if (!existsSync(taskPath)) {
     const num = stem.match(/^\s*(\d+)/)?.[1];
@@ -214,6 +227,8 @@ async function send(filePath, meta, origName) {
   form.append('name', meta.name || basename(origName, extname(origName)));
   form.append('source', 'папка «Ролики VibePost»');
   if (meta.caption) form.append('caption', meta.caption);
+  if (meta.prompt) form.append('prompt', meta.prompt);
+  if (meta.deliveryId) form.append('delivery_id', meta.deliveryId);
 
   const res = await fetch(`${url}/functions/v1/ingest-video`, {
     method: 'POST',
@@ -239,6 +254,10 @@ function moveTo(dir, filePath, пометка = '') {
   renameSync(filePath, target);
   const caption = filePath.replace(/\.[^.]+$/, '.txt');
   if (existsSync(caption)) renameSync(caption, target.replace(/\.[^.]+$/, '.txt'));
+  const generationSidecar = sidecarPathForVideo(filePath);
+  if (existsSync(generationSidecar)) {
+    renameSync(generationSidecar, target.replace(/\.[^.]+$/, '.meta.json'));
+  }
 }
 
 // Python на Windows печатает русский в кодировке консоли, и разбор вывода
@@ -544,7 +563,7 @@ async function записатьЗамер(id, ч) {
 
   const [ролик] = await (await fetch(
     `${url}/rest/v1/incoming_videos?id=eq.${id}` +
-    `&select=name,user_id,idea_id,target_platform,causal_pattern`, { headers: h },
+    `&select=name,user_id,idea_id,target_platform,causal_pattern,render_review`, { headers: h },
   )).json().catch(() => [null]);
   if (!ролик) return;
 
@@ -569,6 +588,31 @@ async function записатьЗамер(id, ч) {
   // 27.10.2026, заказчица: при замере в норме задания нет — ей приходит
   // замер с кнопками, решает она. Смысл — строкой «Смысл» из разбора Gemini.
   if (ч.годится) return;
+
+  // 07.12.2026: одно открытое задание на ролик. Раньше на питона 01.11 пришло
+  // два задания подряд, и две бригады писали два промта на один ролик.
+  const открытые = await (await fetch(
+    `${url}/rest/v1/claude_tasks?video_id=eq.${id}&status=in.(new,processing)&select=id&limit=1`,
+    { headers: h },
+  )).json().catch(() => []);
+  if (Array.isArray(открытые) && открытые.length) {
+    console.log('   задание на этот ролик уже открыто — второе не завожу');
+    return;
+  }
+
+  // 07.12.2026: разбор против промта (video-from-bot) называет главную проблему
+  // и что переделать — бригада получает это дословно, а не одну фразу смысла.
+  const рр = ролик.render_review && typeof ролик.render_review === 'object' ? ролик.render_review : null;
+  const разборДляБригады = рр && рр.render_verdict === 'REVISE'
+    ? ` РАЗБОР ГОТОВОГО РОЛИКА ПРОТИВ ПРОМТА: главная проблема — ${рр.critical_issue ?? '—'}.` +
+      (рр.revision_instruction ? ` Что переделать: ${рр.revision_instruction}.` : '') +
+      (Array.isArray(рр.prompt_missed) && рр.prompt_missed.length
+        ? ` Генератор пропустил или исказил: ${рр.prompt_missed.join('; ')}.` : '') +
+      (Array.isArray(рр.prompt_done) && рр.prompt_done.length
+        ? ` Сыграно — сохранить: ${рр.prompt_done.join('; ')}.` : '') +
+      (Array.isArray(рр.static_or_repeated_segments) && рр.static_or_repeated_segments.length
+        ? ` Без новой информации: ${рр.static_or_repeated_segments.join(', ')}.` : '')
+    : '';
 
   const заданиеНаРазбор = `Смысл ролика «${ролик.name}» не проверен при нормальном замере ${ч.среднее}/${ч.худшая}. ` +
     'Прочитай существующий разбор и проверь именно этот готовый ролик по цели docs/ЦЕЛЬ_РОЛИКА.md. ' +
@@ -596,6 +640,7 @@ async function записатьЗамер(id, ч) {
         `счётчик, критик — ролик должен стать таким, как в цели; провальное место ` +
         `(по замеру) тем же текстом не повторять; 4) критик пишет <имя>.critic.md.` +
         краяЗадания(ч) +
+        разборДляБригады +
         эталон +
         (ролик.target_platform === 'youtube_shorts' && ролик.causal_pattern
           ? ` TRUSTED INTERNAL METADATA: target_platform=youtube_shorts; ` +
@@ -705,6 +750,18 @@ async function обработать(filePath, { переозвучить }) {
     const ответ = await send(рабочий, meta, filePath);
     const заголовок = заголовокИз(meta.name);
     if (ответ?.id) {
+      if (meta.ideaId) {
+        await fetch(`${url}/rest/v1/incoming_videos?id=eq.${ответ.id}`, {
+          method: 'PATCH',
+          headers: {
+            apikey: serviceKey, Authorization: `Bearer ${serviceKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ idea_id: meta.ideaId }),
+        }).then((r) => {
+          if (!r.ok) throw new Error(`idea link: ${r.status}`);
+        });
+      }
       await записатьЗамер(
         ответ.id,
         await замер(рабочий, meta.name || basename(filePath), ответ.id),
@@ -723,6 +780,24 @@ async function обработать(filePath, { переозвучить }) {
           },
           body: JSON.stringify(патч),
         }).catch(() => {});
+      }
+      if (meta.generationJobId) {
+        await fetch(`${url}/rest/v1/video_generation_jobs?id=eq.${meta.generationJobId}` +
+          `&idea_id=eq.${meta.ideaId}`, {
+          method: 'PATCH',
+          headers: {
+            apikey: serviceKey, Authorization: `Bearer ${serviceKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            status: 'completed',
+            incoming_video_id: ответ.id,
+            completed_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          }),
+        }).then((r) => {
+          if (!r.ok) throw new Error(`generation job link: ${r.status}`);
+        });
       }
     }
     moveTo(
@@ -951,6 +1026,7 @@ async function полосыОжидаютClaude(подпись = null) {
 }
 
 async function разбудитьЕслиЖдут() {
+  if (existsSync(паузаClaude)) return;
   if (!url || !serviceKey) return;
   let ждут;
   try {
@@ -1049,7 +1125,36 @@ async function разбудитьЕслиЖдут() {
  * не поднимет сам — замок dezhurny-opisaniya.pid. Зазор тот же, полминуты.
  */
 const следОписаний = join(base, 'dezhurny-opisaniya-last.txt');
+
+/**
+ * A provider button queues a browser job. The always-running intake process
+ * wakes a one-shot worker; the worker has its own exclusive lock and atomically
+ * claims one row, so repeated ticks cannot start the same Google generation.
+ */
+async function разбудитьГенератор() {
+  if (existsSync(паузаClaude) || !url || !serviceKey) return;
+  let queued;
+  try {
+    queued = await (await fetch(
+      `${url}/rest/v1/video_generation_jobs?status=eq.queued&select=id&limit=1`,
+      { headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` } },
+    )).json();
+  } catch { return; }
+  if (!Array.isArray(queued) || !queued.length) return;
+
+  const worker = fileURLToPath(new URL('scripts/video-generation-worker.mjs', root));
+  const child = spawn(process.execPath, [worker, '--once'], {
+    cwd: fileURLToPath(root),
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  });
+  child.unref();
+  console.log(`[генератор] поднимаю Claude Code для задания ${queued[0].id}`);
+}
+
 async function разбудитьОписания() {
+  if (existsSync(паузаClaude)) return;
   if (!url || !serviceKey) return;
   let ждут;
   try {
@@ -1490,6 +1595,7 @@ async function tick() {
     await подтвердитьДоделки();
     await двигатьПолосу();
     await разбудитьЕслиЖдут();
+    await разбудитьГенератор();
     await разбудитьОписания();
     await просмотр(readyDir, false);
     await просмотр(dubDir, true);

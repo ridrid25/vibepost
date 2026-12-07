@@ -38,6 +38,95 @@ export const FAST_REVIEW_SCHEMA = {
   required: ["review", "ok", "speech", "tag", "hooks"],
 };
 
+// ── Разбор готового ролика против промта (заказчица 07.12.2026: «Начни
+// делать доделки завода» по разбору предложений Кодекса) ──────────────────
+// Быстрый разбор пропускал слабые ролики: мышь с мышеловкой «прошла», хотя
+// развязка видна с первого кадра, реплика повторяла картинку, а финал не
+// менял начало. Теперь Gemini сравнивает ролик с полным промтом и обязан
+// назвать доказательства досмотра и пересмотра. «Годен» решает код, а не
+// модель: нет доказательства — ролик не прошёл.
+export const RENDER_REVIEW_SCHEMA = {
+  type: "OBJECT",
+  properties: {
+    first_frame_question: { type: "STRING", description: "что зритель ещё НЕ знает после первого кадра и хочет узнать; пусто, если развязка ясна сразу" },
+    payoff_reveal_second: { type: "NUMBER", description: "секунда, на которой полностью раскрывается развязка шутки" },
+    story_changes: {
+      type: "ARRAY",
+      description: "моменты, когда ситуация НЕОБРАТИМО меняется (новое положение героя, цель, препятствие, последствие). Движение камеры, склейка, зум и мимика — НЕ изменение",
+      items: { type: "OBJECT", properties: { t: { type: "NUMBER" }, what: { type: "STRING" } }, required: ["t", "what"] },
+    },
+    punch_adds_new_information: { type: "STRING", enum: ["YES", "NO"], description: "добавляет ли реплика то, чего не видно в кадре" },
+    rewatch_detail: { type: "STRING", description: "новая конкретная деталь, которую зритель замечает в финале; пусто, если её нет" },
+    why_rewatch: { type: "STRING", description: "как эта деталь меняет смысл начала и что зритель проверит при повторе; «есть петля» — не ответ" },
+    sound_off_clear: { type: "STRING", enum: ["YES", "NO"], description: "понятна ли шутка без звука" },
+    static_or_repeated_segments: { type: "ARRAY", items: { type: "STRING" }, description: "отрезки «с–с», где нет новой информации" },
+    prompt_done: { type: "ARRAY", items: { type: "STRING" }, description: "что из промта сыграно" },
+    prompt_missed: { type: "ARRAY", items: { type: "STRING" }, description: "что из промта генератор пропустил или исказил" },
+    critical_issue: { type: "STRING", description: "одна главная проблема ролика по-русски" },
+    revision_instruction: { type: "STRING", description: "конкретное задание бригаде на переделку, по-русски, 1-3 фразы" },
+    review_confidence: { type: "STRING", enum: ["LOW", "MEDIUM", "HIGH"] },
+    render_verdict: { type: "STRING", enum: ["APPROVE", "REVISE"] },
+  },
+  required: ["first_frame_question", "payoff_reveal_second", "story_changes",
+    "punch_adds_new_information", "rewatch_detail", "why_rewatch", "sound_off_clear",
+    "static_or_repeated_segments", "prompt_done", "prompt_missed", "critical_issue",
+    "revision_instruction", "review_confidence", "render_verdict"],
+};
+
+export function buildRenderReviewPrompt({ targetPlatformLabel, productionPrompt, ideaContext }) {
+  return `Площадка: ${targetPlatformLabel}. Ролик 10 секунд, говорящий зверь, ` +
+    `сухой взрослый чёрный юмор про деньги и работу.\n` +
+    (productionPrompt
+      ? `ПРОМТ, по которому ролик снимали (сравни с ним):\n${productionPrompt}\n`
+      : `Промта нет, только задумка: ${ideaContext || "неизвестна"}\n`) +
+    `\nСмотри ролик по секундам. Вопрос не «понятен ли смысл», а «хочется ли ` +
+    `досмотреть и пересмотреть». Движение камеры, склейки, зум и мимика — не ` +
+    `развитие сюжета: развитие — это новое положение героя, новая цель, новое ` +
+    `препятствие или последствие. Если развязка видна уже в первом кадре, а ` +
+    `реплика повторяет показанное — это REVISE. APPROVE только с конкретными ` +
+    `доказательствами: вопрос первого кадра, поздняя развязка, новая деталь в ` +
+    `финале и то, как она меняет начало. Сравни ролик с промтом: что сыграно, ` +
+    `что генератор пропустил или исказил. Пиши по-русски.`;
+}
+
+/** Код, а не модель, решает «годен»: без доказательств — REVISE. */
+export function gateRenderReview(raw) {
+  const r = raw && typeof raw === "object" ? raw : {};
+  const есть = (v) => typeof v === "string" && v.trim().length >= 10;
+  const причины = [];
+  if (!есть(r.first_frame_question)) причины.push("после первого кадра зрителю нечего узнавать");
+  if (!(Number(r.payoff_reveal_second) >= 3)) причины.push("развязка раскрыта в первые секунды");
+  if (!Array.isArray(r.story_changes) || r.story_changes.length < 2) причины.push("ситуация почти не меняется");
+  if (r.punch_adds_new_information !== "YES") причины.push("реплика не добавляет нового к картинке");
+  if (!есть(r.rewatch_detail) || !есть(r.why_rewatch)) причины.push("нет детали, ради которой пересматривают");
+  if (r.sound_off_clear !== "YES") причины.push("без звука шутка не понятна");
+  if (r.review_confidence === "LOW") причины.push("проверка неуверенная");
+  const verdict = r.render_verdict === "APPROVE" && причины.length === 0 ? "APPROVE" : "REVISE";
+  // Одна строка: приёмник читает «Смысл: не прошёл — …» только из последней строки.
+  const critical = String(r.critical_issue ?? "").replace(/\s+/g, " ").replace(/[.!]+$/, "").trim() ||
+    причины[0] || "ролик не доказал, что его досмотрят";
+  return { ...r, render_verdict: verdict, gate_reasons: причины, critical_issue: critical };
+}
+
+/** Итоговый текст разбора: строка «Смысл» — по итогу второго разбора. */
+export function composeReviewText(fastReview, render) {
+  const строки = String(fastReview ?? "").trim().split(/\r?\n/)
+    .filter((с) => !/^\s*Смысл:/i.test(с));
+  if (!render || render.render_verdict === "NOT_VERIFIED") {
+    строки.push("Проверка досмотра не завершилась — смысл не проверен.");
+    return строки.join("\n");
+  }
+  if (render.first_frame_question) строки.push(`Вопрос первого кадра: ${render.first_frame_question}`);
+  if (render.rewatch_detail) строки.push(`Деталь для пересмотра: ${render.rewatch_detail}`);
+  const быстрыйПрошёл = /Смысл:\s*прош[её]л/i.test(String(fastReview ?? ""));
+  строки.push(render.render_verdict === "APPROVE" && быстрыйПрошёл
+    ? "Смысл: прошёл"
+    : `Смысл: не прошёл — ${render.render_verdict === "APPROVE"
+      ? String(fastReview ?? "").match(/Смысл:\s*не прош[её]л\s*[—–:-]\s*(.+)/i)?.[1]?.trim() || render.critical_issue
+      : render.critical_issue}`);
+  return строки.join("\n");
+}
+
 export const CAUSAL_REVIEW_SCHEMA = {
   type: "OBJECT",
   properties: {
