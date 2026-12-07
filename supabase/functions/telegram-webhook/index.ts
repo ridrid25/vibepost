@@ -146,7 +146,9 @@ async function handleCommand(
     else if (raw.includes("сводка")) cmd = "/today";
     else if (raw.includes("как дела")) cmd = "/health";
     else if (raw.includes("сломалось") || raw.includes("sos")) cmd = "/sos";
-    else if (raw.includes("идеи")) cmd = "/ideas";
+    // Только кнопка «💡 Идеи» или одно слово «идеи». 07.12.2026 по подстроке
+    // любое сообщение со словом «идеи» запускало генератор без её нажатия.
+    else if (raw.startsWith("💡") || raw === "идеи") cmd = "/ideas";
     else if (raw.includes("дайджест")) cmd = "/digest";
     else if (raw.includes("входящие")) cmd = "/inbox";
     else if (raw.includes("задание")) cmd = "/task";
@@ -1195,6 +1197,15 @@ Deno.serve(async (req) => {
 
   const update = await req.json().catch(() => null);
   if (!update) return json(200, { ok: true });
+
+  // 07.12.2026: одно и то же обновление выполняем один раз. Telegram присылает
+  // его заново, если вебхук не ответил вовремя, — «Идеи» ждут генератор больше
+  // минуты, и каждый повтор запускал новую партию: шесть партий подряд.
+  if (typeof update.update_id === "number") {
+    const { error: повтор } = await admin.from("telegram_updates_seen")
+      .insert({ update_id: update.update_id });
+    if (повтор?.code === "23505") return json(200, { ok: true, duplicate: true });
+  }
 
   try {
     if (update.message_reaction_count) {
