@@ -48,6 +48,7 @@ export const FAST_REVIEW_SCHEMA = {
 export const RENDER_REVIEW_SCHEMA = {
   type: "OBJECT",
   properties: {
+    matched_prompt_version: { type: "STRING", description: "метка версии промта, по которой снят ролик; пусто, если промта нет" },
     first_frame_question: { type: "STRING", description: "что зритель ещё НЕ знает после первого кадра и хочет узнать; пусто, если развязка ясна сразу" },
     payoff_reveal_second: { type: "NUMBER", description: "секунда, на которой полностью раскрывается развязка шутки" },
     story_changes: {
@@ -73,12 +74,27 @@ export const RENDER_REVIEW_SCHEMA = {
     "revision_instruction", "review_confidence", "render_verdict"],
 };
 
-export function buildRenderReviewPrompt({ targetPlatformLabel, productionPrompt, ideaContext }) {
+/**
+ * productionPrompts — последние отправленные версии [{version, prompt}].
+ * 07.12.2026: одна версия из карточки идеи часто устаревшая (бобр снят по v6,
+ * а сверяли с v4). Поэтому модель сначала находит, по какой версии снят дубль.
+ */
+export function buildRenderReviewPrompt({ targetPlatformLabel, productionPrompt, productionPrompts, ideaContext }) {
+  const версии = (Array.isArray(productionPrompts) ? productionPrompts : [])
+    .filter((в) => в && typeof в.prompt === "string" && в.prompt.length > 0);
+  if (!версии.length && productionPrompt) версии.push({ version: "карточка", prompt: productionPrompt });
+  const блокПромта = версии.length > 1
+    ? `Ниже ${версии.length} версий промта этой идеи. Ролик снят по ОДНОЙ из них. ` +
+      `Сначала по героям, одежде, месту, реквизиту и действию определи, по какой ` +
+      `(впиши её метку в matched_prompt_version), и сравнивай ролик только с ней. ` +
+      `Детали других версий — не ошибка ролика.\n` +
+      версии.map((в) => `=== ВЕРСИЯ ${в.version} ===\n${в.prompt}`).join("\n") + "\n"
+    : версии.length === 1
+      ? `ПРОМТ, по которому ролик снимали (сравни с ним; метку «${версии[0].version}» впиши в matched_prompt_version):\n${версии[0].prompt}\n`
+      : `Промта нет, только задумка: ${ideaContext || "неизвестна"}\n`;
   return `Площадка: ${targetPlatformLabel}. Ролик 10 секунд, говорящий зверь, ` +
     `сухой взрослый чёрный юмор про деньги и работу.\n` +
-    (productionPrompt
-      ? `ПРОМТ, по которому ролик снимали (сравни с ним):\n${productionPrompt}\n`
-      : `Промта нет, только задумка: ${ideaContext || "неизвестна"}\n`) +
+    блокПромта +
     `\nСмотри ролик по секундам. Вопрос не «понятен ли смысл», а «хочется ли ` +
     `досмотреть и пересмотреть». Движение камеры, склейки, зум и мимика — не ` +
     `развитие сюжета: развитие — это новое положение героя, новая цель, новое ` +

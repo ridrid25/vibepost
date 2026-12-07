@@ -358,6 +358,39 @@ if (команда === 'список') {
     [{ text: '🎞 Сделать во Flow', callback_data: `gen:flow:${generationIdeaId}` }],
   ] : null);
   console.log(`отправлено, ${компакт.length} знаков`);
+  // 07.12.2026: каждую отправленную версию храним. Разбор готового ролика
+  // сравнивает дубль с последними версиями, а не с одной из карточки идеи
+  // (бобр снят по v6, а разбор сверял с v4 — ложное «смысл не прошёл»).
+  try {
+    const { basename } = await import('node:path');
+    const имя = basename(файл).replace(/\.json$/i, '');
+    const м = имя.match(/^(.*?)-(v\d+[a-z]?)$/i);
+    const slug = м ? м[1] : имя;
+    const версия = м ? м[2] : имя;
+    const идеяОтвет = await fetch(
+      generationIdeaId
+        ? `${url}/rest/v1/video_ideas?id=eq.${generationIdeaId}&select=id,user_id,slug&limit=1`
+        : `${url}/rest/v1/video_ideas?slug=eq.${encodeURIComponent(slug)}&select=id,user_id,slug&limit=1`,
+      { headers: h },
+    );
+    const [идея] = идеяОтвет.ok ? await идеяОтвет.json() : [];
+    if (идея?.user_id) {
+      const запись = await fetch(`${url}/rest/v1/sent_prompts?on_conflict=user_id,prompt_hash`, {
+        method: 'POST',
+        headers: { ...h, Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({
+          user_id: идея.user_id, idea_id: идея.id, slug: идея.slug ?? slug, version: версия,
+          prompt: компакт, prompt_hash: createHash('sha256').update(компакт, 'utf8').digest('hex'),
+          sent_at: new Date().toISOString(),
+        }),
+      });
+      if (!запись.ok) console.log(`версия промта не записана: ${запись.status}`);
+    } else {
+      console.log(`идея «${slug}» не найдена — версия промта не записана`);
+    }
+  } catch (e) {
+    console.log(`версия промта не записана: ${e.message}`);
+  }
 } else {
   console.log('команды: список | взять [кто] | ролик <файл> [id-ролика] \"подпись\" | готово <id> | сбой <id> "причина" | доделано <id> | сказать "текст" | промпт <файл.json> [--task <id>] [подпись]');
 }

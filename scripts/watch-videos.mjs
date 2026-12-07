@@ -605,6 +605,9 @@ async function записатьЗамер(id, ч) {
   const рр = ролик.render_review && typeof ролик.render_review === 'object' ? ролик.render_review : null;
   const разборДляБригады = рр && рр.render_verdict === 'REVISE'
     ? ` РАЗБОР ГОТОВОГО РОЛИКА ПРОТИВ ПРОМТА: главная проблема — ${рр.critical_issue ?? '—'}.` +
+      // 07.12.2026: дубль сверяется с той версией, по которой снят. Её и чинить.
+      (рр.matched_prompt_version
+        ? ` Дубль снят по версии промта ${рр.matched_prompt_version} — переделывать от неё.` : '') +
       (рр.revision_instruction ? ` Что переделать: ${рр.revision_instruction}.` : '') +
       (Array.isArray(рр.prompt_missed) && рр.prompt_missed.length
         ? ` Генератор пропустил или исказил: ${рр.prompt_missed.join('; ')}.` : '') +

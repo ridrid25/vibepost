@@ -166,10 +166,37 @@ async function разобрать(
  * отдельно от быстрого: идея находится только ПОСЛЕ быстрого разбора — по
  * зверю в кадре, а без подписи Gemini раньше вообще не видел задумку.
  */
+/**
+ * Последние три отправленные версии промта идеи (sent_prompts) плюс промт из
+ * карточки, если его среди них нет. 07.12.2026: карточка хранит одну версию,
+ * часто устаревшую, — дубль бобра v6 сверили с v4 и забраковали ложно.
+ */
+async function версииПромта(
+  admin: SupabaseClient,
+  userId: string,
+  idea: Record<string, unknown>,
+): Promise<{ version: string; prompt: string }[]> {
+  const slug = typeof idea.slug === "string" && /^[a-z0-9-]+$/i.test(idea.slug) ? idea.slug : "";
+  const { data } = await admin.from("sent_prompts").select("version,prompt")
+    .eq("user_id", userId)
+    .or(`idea_id.eq.${idea.id}${slug ? `,slug.eq.${slug}` : ""}`)
+    .order("sent_at", { ascending: false }).limit(3);
+  const версии = (data ?? []).map((в) => ({ version: String(в.version), prompt: String(в.prompt) }));
+  const карточка = typeof idea.prompt === "string" ? idea.prompt.trim() : "";
+  if (карточка) {
+    let сжатая = карточка;
+    try { сжатая = JSON.stringify(JSON.parse(карточка)); } catch { /* не JSON — как есть */ }
+    if (!версии.some((в) => в.prompt === карточка || в.prompt === сжатая)) {
+      версии.push({ version: "карточка", prompt: карточка });
+    }
+  }
+  return версии;
+}
+
 async function разобратьПротивПромта(
   admin: SupabaseClient,
   bytes: Uint8Array,
-  productionPrompt: string | null,
+  productionPrompts: { version: string; prompt: string }[],
   задумка: string,
   targetPlatform: string,
 ): Promise<Record<string, unknown>> {
@@ -187,7 +214,7 @@ async function разобратьПротивПромта(
           {
             text: buildRenderReviewPrompt({
               targetPlatformLabel: platformLabel(targetPlatform),
-              productionPrompt,
+              productionPrompts,
               ideaContext: задумка,
             }),
           },
@@ -410,10 +437,12 @@ Deno.serve(async (req) => {
     let renderReview: Record<string, unknown> | null = null;
     if (!быстрыйУпал) {
       try {
+        const версии = idea ? await версииПромта(admin, profile.id, idea) : [];
         renderReview = gateRenderReview(await разобратьПротивПромта(
-          admin, bytes, typeof idea?.prompt === "string" ? idea.prompt : null, задумка, targetPlatform,
+          admin, bytes, версии, задумка, targetPlatform,
         ));
-        renderReview.compared_with_prompt = typeof idea?.prompt === "string" && idea.prompt.length > 0;
+        renderReview.compared_with_prompt = версии.length > 0;
+        renderReview.prompt_versions_offered = версии.map((в) => в.version);
       } catch (e) {
         renderReview = {
           render_verdict: "NOT_VERIFIED",
