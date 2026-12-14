@@ -80,6 +80,20 @@ function ownerKeyboard(targetPlatform: string) {
   };
 }
 
+/**
+ * Похоже на реплику или замечание, а не на заголовок.
+ * 14.12.2026 Татьяна на «название» прислала «Слова должны быть: «Давка в
+ * автобусе — это новогодний квест…»» — тире внутри реплики сделало кусок
+ * фразы заголовком в кадре. Её ответ: «Это реплика, а не заголовок».
+ */
+function похожеНаРеплику(строка: string): boolean {
+  // Кавычка не в начале: «Слова должны быть: «…»». Заголовок в кавычках
+  // целиком («Мой проездной») остаётся заголовком.
+  return /\S\s*[«"“]/.test(строка.trim()) ||
+    /^(слова|реплик|текст|фраз|говорит|скаж|должн|голос|озвуч)/i.test(строка.trim()) ||
+    строка.length > 80;
+}
+
 function trustedVideoContext(video: Record<string, unknown> | null) {
   if (!video || video.target_platform !== TARGET_PLATFORMS.YOUTUBE_SHORTS || !video.causal_pattern) {
     return "";
@@ -180,7 +194,7 @@ async function handleCommand(
       .eq("id", profile.awaiting_video_id).maybeSingle();
 
     let ответ: string;
-    if (ждём === "name") {
+    if (ждём === "name" && !похожеНаРеплику(первая)) {
       const заголовок = первая.includes("—") ? первая.split("—").pop()!.trim() : первая;
       await admin.from("incoming_videos").update({
         name: первая.includes("—") ? первая.slice(0, 200) : `${ролик?.tag ?? "Ролик"} — ${первая}`,
@@ -268,7 +282,7 @@ async function handleCommand(
       const явное = первая.match(/^назван\S*\s*[-—:]?\s*[«"]?(.+?)[»"]?$/i);
       const заголовок = явное
         ? явное[1].trim()
-        : (первая.includes("—") && первая.length <= 80
+        : (первая.includes("—") && !похожеНаРеплику(первая)
           ? первая.split("—").pop()!.trim()
           : null);
       // Название — это знак согласия: ролик годится, можно вешать титры.
